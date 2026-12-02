@@ -13,11 +13,13 @@ pub const exit_usage: u8 = 2;
 pub const usage =
     \\zginlint — a linter for Zig source.
     \\Rules: zginlint/max-comment-lines, zginlint/no-catch-unreachable,
-\\       zginlint/no-std-log-warn.
+    \\       zginlint/no-std-log-warn.
     \\
     \\usage: zginlint [options] <path>...
     \\
     \\  <path> is a .zig file, or a directory walked for .zig files.
+    \\  The summary's file count is the files READ, findings or not, so
+    \\  "0 finding(s) in 0 file(s)" means there was nothing to read.
     \\
     \\options:
     \\  --max-comment-lines <n>   Ceiling on the lines of one comment block
@@ -130,8 +132,13 @@ fn lint(
     defer zginlint.deinitFindings(allocator, reports);
 
     var total: u32 = 0;
-    for (reports) |report| total += @intCast(report.diagnostics.len);
-    for (reports) |report| try writeFindings(stdout, report.path, report.diagnostics);
+    for (reports) |report| {
+        total += @intCast(report.diagnostics.len);
+        if (report.diagnostics.len == 0) continue;
+        try writeFindings(stdout, report.path, report.diagnostics);
+    }
+    // One entry per file read, clean or not, so the count is the files linted — not the files that
+    // happened to have a finding. "0 in 0" therefore means nothing was read at all.
     try stdout.print("zginlint: {d} finding(s) in {d} file(s)", .{ total, reports.len });
     for (zginlint.rules) |declaration| {
         const per_rule = countRule(reports, declaration.id);
@@ -139,7 +146,7 @@ fn lint(
         try stdout.print(" — {s}: {d}", .{ declaration.id, per_rule });
     }
     try stdout.writeAll("\n");
-    return if (reports.len == 0) exit_clean else exit_findings;
+    return if (total == 0) exit_clean else exit_findings;
 }
 
 /// How many of the reported findings belong to one rule.
@@ -289,7 +296,7 @@ test "cli: a tree with a long block reports it and exits 1" {
         result.out,
         "nested/long.zig:1:1: error Comment block has 4 lines; max is 3 (zginlint/max-comment-lines)",
     ) != null);
-    try testing.expect(std.mem.indexOf(u8, result.out, "1 finding(s) in 1 file(s)") != null);
+    try testing.expect(std.mem.indexOf(u8, result.out, "1 finding(s) in 2 file(s)") != null);
 }
 
 test "cli: both rules report on one file" {
@@ -324,7 +331,9 @@ test "cli: a clean tree exits 0" {
     const result = try runCli(&.{root}, &out_buffer, &err_buffer);
 
     try testing.expectEqual(@as(u8, 0), result.code);
-    try testing.expect(std.mem.indexOf(u8, result.out, "0 finding(s) in 0 file(s)") != null);
+    // Clean, but it did read one file — the number must say so, or "0 in 0" cannot be
+    // distinguished from a run that walked nothing.
+    try testing.expect(std.mem.indexOf(u8, result.out, "0 finding(s) in 1 file(s)") != null);
 }
 
 test "cli: a path that does not exist is an error, not a clean run" {

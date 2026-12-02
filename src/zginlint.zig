@@ -217,11 +217,8 @@ fn appendFindings(
     out: *std.ArrayList(FileFindings),
 ) !void {
     const found = try lintSource(allocator, source, options);
-    if (found.len == 0) {
-        allocator.free(found);
-        allocator.free(path);
-        return;
-    }
+    // A clean file is still a file that was read, so it is still recorded: the CLI prints this
+    // slice's length as "N file(s)", and "0 finding(s) in 0 file(s)" must mean "nothing was read".
     try out.append(allocator, .{ .path = path, .diagnostics = found });
 }
 
@@ -289,9 +286,13 @@ test "zginlint: lintPaths walks nested directories and only .zig files" {
     const reports = try lintPaths(testing.allocator, testing.io, &.{root}, .{});
     defer deinitFindings(testing.allocator, reports);
 
-    try testing.expectEqual(@as(usize, 1), reports.len);
-    try testing.expect(std.mem.endsWith(u8, reports[0].path, "nested/long.zig"));
-    try testing.expectEqual(@as(usize, 1), reports[0].diagnostics.len);
+    try testing.expectEqual(@as(usize, 2), reports.len);
+    // The clean file comes first by path, and it is REPORTED: a file with no finding is still a
+    // file that was read, which is what the CLI's "N file(s)" counts.
+    try testing.expect(std.mem.endsWith(u8, reports[0].path, "clean.zig"));
+    try testing.expectEqual(@as(usize, 0), reports[0].diagnostics.len);
+    try testing.expect(std.mem.endsWith(u8, reports[1].path, "nested/long.zig"));
+    try testing.expectEqual(@as(usize, 1), reports[1].diagnostics.len);
 }
 
 test "zginlint: lintPaths sorts its report by path" {
@@ -305,12 +306,13 @@ test "zginlint: lintPaths sorts its report by path" {
     const reports = try lintPaths(testing.allocator, testing.io, &.{root}, .{});
     defer deinitFindings(testing.allocator, reports);
 
-    try testing.expectEqual(@as(usize, 2), reports.len);
+    try testing.expectEqual(@as(usize, 3), reports.len);
     try testing.expect(std.mem.endsWith(u8, reports[0].path, "aaa.zig"));
-    try testing.expect(std.mem.endsWith(u8, reports[1].path, "nested/long.zig"));
+    try testing.expect(std.mem.endsWith(u8, reports[1].path, "clean.zig"));
+    try testing.expect(std.mem.endsWith(u8, reports[2].path, "nested/long.zig"));
 }
 
-test "zginlint: a clean tree reports nothing" {
+test "zginlint: a clean tree reports the one file it read, with no findings" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "clean.zig", .data = "// one\n// two\n// three\n" });
@@ -319,7 +321,8 @@ test "zginlint: a clean tree reports nothing" {
 
     const reports = try lintPaths(testing.allocator, testing.io, &.{root}, .{});
     defer deinitFindings(testing.allocator, reports);
-    try testing.expectEqual(@as(usize, 0), reports.len);
+    try testing.expectEqual(@as(usize, 1), reports.len);
+    try testing.expectEqual(@as(usize, 0), reports[0].diagnostics.len);
 }
 
 test "zginlint: a single file path lints that file" {
