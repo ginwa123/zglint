@@ -1,5 +1,5 @@
-//! Project-wide unused-function analysis.
-//! Imports are not uses: a function is live only when a root reaches it
+//! Project-wide unused-declaration analysis.
+//! Imports are not uses: a declaration is live only when a root reaches it
 //! through an actual reference. Anything ambiguous is treated as used.
 
 const std = @import("std");
@@ -10,7 +10,13 @@ const Ast = std.zig.Ast;
 pub const Options = struct {
     /// Treat `pub` declarations as roots instead of candidates.
     ignore_pub: bool = false,
+    /// Report unused functions as well as other declarations.
+    include_functions: bool = true,
+    /// Report unused types, constants, variables, and import aliases.
+    include_declarations: bool = false,
 };
+
+pub const DeclKind = enum { function, type_decl, declaration };
 
 pub const Finding = struct {
     /// Owned by this finding.
@@ -19,13 +25,24 @@ pub const Finding = struct {
     column: u32,
     /// Owned by this finding.
     name: []u8,
+    kind: DeclKind,
 
     pub fn deinit(self: *Finding, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
         allocator.free(self.name);
-        self.* = .{ .path = &.{}, .line = 0, .column = 0, .name = &.{} };
+        self.* = .{ .path = &.{}, .line = 0, .column = 0, .name = &.{}, .kind = .declaration };
     }
 };
+
+/// The one-line diagnostic message for a finding.
+pub fn message(allocator: std.mem.Allocator, finding: Finding) ![]u8 {
+    const noun = switch (finding.kind) {
+        .function => "function",
+        .type_decl => "type",
+        .declaration => "declaration",
+    };
+    return std.fmt.allocPrint(allocator, "{s} '{s}' is never used", .{ noun, finding.name });
+}
 
 pub fn deinitFindings(allocator: std.mem.Allocator, findings: []Finding) void {
     for (findings) |*item| item.deinit(allocator);
@@ -53,12 +70,15 @@ const ItemKind = enum { function, variable, test_block, comptime_block };
 
 const Item = struct {
     kind: ItemKind,
+    decl_kind: DeclKind = .declaration,
     file_index: usize,
     name: []const u8,
     container_path: []u8,
     start_tok: Ast.TokenIndex,
     end_tok: Ast.TokenIndex,
     name_tok: ?Ast.TokenIndex = null,
+    decl_start_tok: ?Ast.TokenIndex = null,
+    decl_end_tok: ?Ast.TokenIndex = null,
     is_pub: bool = false,
     is_export: bool = false,
     is_root: bool = false,
@@ -207,7 +227,13 @@ pub fn analyze(
         findings.deinit(allocator);
     }
     for (items.items, 0..) |item, index| {
-        if (item.kind != .function or !item.is_candidate or reachable[index]) continue;
+        if (!item.is_candidate or reachable[index]) continue;
+        const report = switch (item.kind) {
+            .function => options.include_functions,
+            .variable => options.include_declarations,
+            else => false,
+        };
+        if (!report) continue;
         const tree = &trees[item.file_index];
         const name_tok = item.name_tok orelse item.start_tok;
         const location = tree.tokenLocation(0, name_tok);
@@ -220,6 +246,7 @@ pub fn analyze(
             .line = @intCast(location.line + 1),
             .column = @intCast(location.column + 1),
             .name = name,
+            .kind = item.decl_kind,
         });
     }
     std.mem.sort(Finding, findings.items, {}, findingLess);
@@ -304,6 +331,7 @@ fn collectFile(
         errdefer allocator.free(path);
         try items.append(allocator, .{
             .kind = .function,
+            .decl_kind = .function,
             .file_index = file_index,
             .name = rec.name,
             .container_path = path,
@@ -323,66 +351,85 @@ fn collectFile(
     }
     for (fn_item_indices) |item_index| _ = try ensureFunctionPath(allocator, items.items, item_index);
 
-    // Container-level variables and aliases are graph nodes too: an unused
-    // `const x = foo();` must not keep `foo` alive.
-    for (1..tree.nodes.len) |node_index| {
-        const node: Ast.Node.Index = @enumFromInt(node_index);
-        const var_decl = tree.fullVarDecl(node) orelse continue;
-        if (insideAnyFunction(fn_recs.items, tree.firstToken(node), tree.lastToken(node))) continue;
-        const export_token = var_decl.extern_export_token;
-        if (export_token) |tok| {
-            if (std.mem.eql(u8, tree.tokenSlice(tok), "extern")) continue;
+    // Container-level variables, types, and aliases are graph nodes too: an
+    // unused `const x = foo();` must not keep `foo` alive.
+    for (containers.items[base_container..], base_container..) |container, container_idx| {
+        var members: []const Ast.Node.Index = undefined;
+        if (container.node == .root) {
+            members = tree.rootDecls();
+        } else {
+            var container_buf: [2]Ast.Node.Index = undefined;
+            const container_decl = tree.fullContainerDecl(&container_buf, container.node) orelse continue;
+            members = container_decl.ast.members;
         }
-        const name_tok = tree.nodeMainToken(node) + 1;
-        if (tree.tokenTag(name_tok) != .identifier) continue;
-        const name = tree.tokenSlice(name_tok);
-        const container_idx = innermostContainer(containers.items, base_container, tree.firstToken(node), tree.lastToken(node));
-        const init_node = var_decl.ast.init_node.unwrap();
-        var start_tok: Ast.TokenIndex = 1;
-        var end_tok: Ast.TokenIndex = 0;
-        var import_path: ?[]u8 = null;
-        var import_member: ?[]u8 = null;
-        var container_target: ?[]u8 = null;
-        if (init_node) |init| {
-            const init_start = tree.firstToken(init);
-            const init_end = tree.lastToken(init);
-            if (containerIndexByNode(containers.items, base_container, init)) |target_container| {
-                container_target = try allocator.dupe(u8, containers.items[target_container].path);
-            } else {
-                start_tok = init_start;
-                end_tok = init_end;
+        for (members) |node| {
+            const var_decl = tree.fullVarDecl(node) orelse continue;
+            const export_token = var_decl.extern_export_token;
+            if (export_token) |tok| {
+                if (std.mem.eql(u8, tree.tokenSlice(tok), "extern")) continue;
             }
-            if (try importInfo(allocator, tree, init_start, init_end)) |info| {
-                import_path = info.path;
-                import_member = info.member;
+            const name_tok = tree.nodeMainToken(node) + 1;
+            if (tree.tokenTag(name_tok) != .identifier) continue;
+            const name = tree.tokenSlice(name_tok);
+            const init_node = var_decl.ast.init_node.unwrap();
+            var start_tok: Ast.TokenIndex = 1;
+            var end_tok: Ast.TokenIndex = 0;
+            var import_path: ?[]u8 = null;
+            var import_member: ?[]u8 = null;
+            var container_target: ?[]u8 = null;
+            var is_type = false;
+            if (init_node) |init| {
+                const init_start = tree.firstToken(init);
+                const init_end = tree.lastToken(init);
+                if (containerIndexByNode(containers.items, base_container, init)) |target_container| {
+                    container_target = try allocator.dupe(u8, containers.items[target_container].path);
+                    start_tok = containers.items[target_container].start_tok;
+                    end_tok = containers.items[target_container].end_tok;
+                    is_type = true;
+                } else {
+                    start_tok = init_start;
+                    end_tok = init_end;
+                }
+                if (try importInfo(allocator, tree, init_start, init_end)) |info| {
+                    import_path = info.path;
+                    import_member = info.member;
+                    if (info.member != null) is_type = true;
+                }
             }
+            errdefer {
+                if (import_path) |owned| allocator.free(owned);
+                if (import_member) |owned| allocator.free(owned);
+                if (container_target) |owned| allocator.free(owned);
+            }
+            const is_export = if (export_token) |tok|
+                std.mem.eql(u8, tree.tokenSlice(tok), "export")
+            else
+                false;
+            const is_discard = std.mem.eql(u8, name, "_");
+            const is_root = is_export or is_discard or var_decl.comptime_token != null or
+                (options.ignore_pub and var_decl.visib_token != null);
+            const container_path = try allocator.dupe(u8, containers.items[container_idx].path);
+            errdefer allocator.free(container_path);
+            try items.append(allocator, .{
+                .kind = .variable,
+                .decl_kind = if (is_type) .type_decl else .declaration,
+                .file_index = file_index,
+                .name = name,
+                .container_path = container_path,
+                .start_tok = start_tok,
+                .end_tok = end_tok,
+                .name_tok = name_tok,
+                .decl_start_tok = tree.firstToken(node),
+                .decl_end_tok = tree.lastToken(node),
+                .is_pub = var_decl.visib_token != null,
+                .is_export = is_export,
+                .is_root = is_root,
+                .is_candidate = !is_root,
+                .import_path = import_path,
+                .import_member = import_member,
+                .container_target = container_target,
+            });
         }
-        errdefer {
-            if (import_path) |owned| allocator.free(owned);
-            if (import_member) |owned| allocator.free(owned);
-            if (container_target) |owned| allocator.free(owned);
-        }
-        const is_export = if (export_token) |tok|
-            std.mem.eql(u8, tree.tokenSlice(tok), "export")
-        else
-            false;
-        const is_root = is_export or var_decl.comptime_token != null or
-            (options.ignore_pub and var_decl.visib_token != null);
-        try items.append(allocator, .{
-            .kind = .variable,
-            .file_index = file_index,
-            .name = name,
-            .container_path = try allocator.dupe(u8, containers.items[container_idx].path),
-            .start_tok = start_tok,
-            .end_tok = end_tok,
-            .is_pub = var_decl.visib_token != null,
-            .is_export = is_export,
-            .is_root = is_root,
-            .is_candidate = false,
-            .import_path = import_path,
-            .import_member = import_member,
-            .container_target = container_target,
-        });
     }
 
     // Test blocks are roots.
@@ -566,6 +613,11 @@ fn contains(outer_start: Ast.TokenIndex, outer_end: Ast.TokenIndex, inner_start:
         (outer_start < inner_start or outer_end > inner_end);
 }
 
+fn strictlyInside(outer_start: Ast.TokenIndex, outer_end: Ast.TokenIndex, inner_start: Ast.TokenIndex, inner_end: Ast.TokenIndex) bool {
+    return outer_start <= inner_start and outer_end >= inner_end and
+        (outer_start < inner_start or outer_end > inner_end);
+}
+
 fn rangeLen(start_tok: Ast.TokenIndex, end_tok: Ast.TokenIndex) u32 {
     if (end_tok < start_tok) return 0;
     return end_tok - start_tok + 1;
@@ -635,15 +687,26 @@ const Analyzer = struct {
         for (self.items, 0..) |other, other_index| {
             if (other_index == item_index) continue;
             if (other.file_index != item.file_index) continue;
-            if (other.kind != .function) continue;
-            if (other.start_tok >= item.start_tok and other.end_tok <= item.end_tok) {
-                try skip.append(self.allocator, .{ .start = other.start_tok, .end = other.end_tok });
+            switch (other.kind) {
+                .function => {
+                    if (strictlyInside(item.start_tok, item.end_tok, other.start_tok, other.end_tok)) {
+                        try skip.append(self.allocator, .{ .start = other.start_tok, .end = other.end_tok });
+                    }
+                },
+                .variable => {
+                    const start = other.decl_start_tok orelse continue;
+                    const end = other.decl_end_tok orelse continue;
+                    if (strictlyInside(item.start_tok, item.end_tok, start, end)) {
+                        try skip.append(self.allocator, .{ .start = start, .end = end });
+                    }
+                },
+                else => {},
             }
         }
         for (self.containers) |container| {
             if (container.file_index != item.file_index) continue;
             if (container.node == .root) continue;
-            if (container.start_tok >= item.start_tok and container.end_tok <= item.end_tok) {
+            if (strictlyInside(item.start_tok, item.end_tok, container.start_tok, container.end_tok)) {
                 try skip.append(self.allocator, .{ .start = container.start_tok, .end = container.end_tok });
             }
         }
@@ -1144,6 +1207,61 @@ test "dead_code: a literal @field uses the named function" {
     }, .{});
     defer deinitFindings(testing.allocator, findings);
     try expectNames(&.{"b"}, findings);
+}
+
+test "dead_code: unused structs, enums, unions, constants and variables are declarations" {
+    const findings = try analyzeSources(&.{
+        "const UnusedStruct = struct { fn helper() void {} };\nconst UnusedEnum = enum { a };\nconst UnusedUnion = union { a: u8 };\nconst unused_const = 1;\nvar unused_var: u8 = 2;\npub fn main() void {}\n",
+    }, .{ .include_declarations = true });
+    defer deinitFindings(testing.allocator, findings);
+    try expectNames(&.{ "UnusedStruct", "helper", "UnusedEnum", "UnusedUnion", "unused_const", "unused_var" }, findings);
+    try testing.expectEqual(DeclKind.type_decl, findings[0].kind);
+    try testing.expectEqual(DeclKind.function, findings[1].kind);
+    try testing.expectEqual(DeclKind.type_decl, findings[2].kind);
+    try testing.expectEqual(DeclKind.type_decl, findings[3].kind);
+    try testing.expectEqual(DeclKind.declaration, findings[4].kind);
+    try testing.expectEqual(DeclKind.declaration, findings[5].kind);
+}
+
+test "dead_code: a used struct keeps its field types alive" {
+    const findings = try analyzeSources(&.{
+        "const Inner = struct { x: u8 };\nconst Outer = struct { inner: Inner };\npub fn main() void { var o: Outer = undefined; _ = o; }\n",
+    }, .{ .include_declarations = true });
+    defer deinitFindings(testing.allocator, findings);
+    try expectNames(&.{}, findings);
+}
+
+test "dead_code: ignore-pub makes pub types and methods roots" {
+    const findings = try analyzeSources(&.{
+        "pub const Api = struct { pub fn method() void {} };\nfn dead() void {}\n",
+    }, .{ .include_declarations = true, .ignore_pub = true });
+    defer deinitFindings(testing.allocator, findings);
+    try expectNames(&.{"dead"}, findings);
+}
+
+test "dead_code: declarations-only mode leaves functions to the function rule" {
+    const findings = try analyzeSources(&.{
+        "const Unused = struct {};\nfn dead() void {}\n",
+    }, .{ .include_declarations = true, .include_functions = false });
+    defer deinitFindings(testing.allocator, findings);
+    try expectNames(&.{"Unused"}, findings);
+}
+
+test "dead_code: an unused import alias is a declaration too" {
+    const findings = try analyzeSources(&.{
+        "const util = @import(\"f1.zig\");\npub fn main() void {}\n",
+        "pub fn foo() void {}\n",
+    }, .{ .include_declarations = true });
+    defer deinitFindings(testing.allocator, findings);
+    try expectNames(&.{ "util", "foo" }, findings);
+}
+
+test "dead_code: a local constant in a top-level block is not a declaration" {
+    const findings = try analyzeSources(&.{
+        "const x = blk: { const y = 1; break :blk y; };\npub fn main() void { _ = x; }\n",
+    }, .{ .include_declarations = true });
+    defer deinitFindings(testing.allocator, findings);
+    try expectNames(&.{}, findings);
 }
 
 test "dead_code: a parse error fails closed" {

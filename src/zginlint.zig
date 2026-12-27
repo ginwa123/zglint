@@ -11,6 +11,7 @@ const rule = @import("rule.zig");
 const max_comment_lines = @import("rules/max_comment_lines.zig");
 const no_catch_unreachable = @import("rules/no_catch_unreachable.zig");
 const no_std_log_warn = @import("rules/no_std_log_warn.zig");
+const no_unused_declarations = @import("rules/no_unused_declarations.zig");
 const no_unused_functions = @import("rules/no_unused_functions.zig");
 
 pub const Diagnostic = diagnostic.Diagnostic;
@@ -29,6 +30,7 @@ pub const rules = [_]rule.Rule{
 /// Rules that need every file in the project. They run only when enabled.
 pub const project_rules = [_]rule.ProjectRule{
     no_unused_functions.declaration,
+    no_unused_declarations.declaration,
 };
 
 /// Every diagnostic a single file produced, with the path it came from.
@@ -618,6 +620,45 @@ test "zginlint: a parse error fails the unused-function run closed" {
     );
 }
 
+test "zginlint: unused declarations include types and constants" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.zig",
+        .data = "const Unused = struct {};\nconst n = 1;\npub fn main() void {}\nfn dead() void {}\n",
+    });
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try rootOf(&tmp, &path_buffer);
+
+    const reports = try lintPaths(testing.allocator, testing.io, &.{root}, .{ .unused_declarations = true });
+    defer deinitFindings(testing.allocator, reports);
+    try testing.expectEqual(@as(usize, 3), reports[0].diagnostics.len);
+    try testing.expectEqualStrings("type 'Unused' is never used", reports[0].diagnostics[0].message);
+    try testing.expectEqualStrings("declaration 'n' is never used", reports[0].diagnostics[1].message);
+    try testing.expectEqualStrings("function 'dead' is never used", reports[0].diagnostics[2].message);
+    try testing.expectEqualStrings("zginlint/no-unused-declarations", reports[0].diagnostics[0].rule_id);
+}
+
+test "zginlint: both unused rules do not report a function twice" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "a.zig",
+        .data = "const Unused = struct {};\nfn dead() void {}\n",
+    });
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try rootOf(&tmp, &path_buffer);
+
+    const reports = try lintPaths(testing.allocator, testing.io, &.{root}, .{
+        .unused_functions = true,
+        .unused_declarations = true,
+    });
+    defer deinitFindings(testing.allocator, reports);
+    try testing.expectEqual(@as(usize, 2), reports[0].diagnostics.len);
+    try testing.expectEqualStrings("zginlint/no-unused-declarations", reports[0].diagnostics[0].rule_id);
+    try testing.expectEqualStrings("zginlint/no-unused-functions", reports[0].diagnostics[1].rule_id);
+}
+
 test "zginlint: fingerprints cover every rule and carry their options" {
     const prints = try fingerprints(testing.allocator, .{ .max_comment_lines = 2 });
     defer deinitFingerprints(testing.allocator, prints);
@@ -629,6 +670,12 @@ test "zginlint: fingerprints cover every rule and carry their options" {
     try testing.expectEqualStrings(rule.no_options, prints[1].text);
     try testing.expectEqualStrings("zginlint/no-unused-functions", prints[3].rule_id);
     try testing.expectEqualStrings("off", prints[3].text);
+    try testing.expectEqualStrings("zginlint/no-unused-declarations", prints[4].rule_id);
+    try testing.expectEqualStrings("off", prints[4].text);
+}
+
+test "zginlint: defaults are reachable from the library root" {
+    try testing.expectEqual(@as(u32, 3), defaults.max_comment_lines);
 }
 
 test "zginlint: comment_scan is reachable from the library root" {

@@ -17,7 +17,8 @@ consumer, pinning it by URL + hash in `build.zig.zon`.
 zig build                                 # build zig-out/bin/zginlint
 zig-out/bin/zginlint src                  # report every finding, exit 1 if any
 zig-out/bin/zginlint --max-comment-lines 2 src
-zig-out/bin/zginlint --unused-functions src   # also detect dead functions
+zig-out/bin/zginlint --unused-functions src   # detect dead functions
+zig-out/bin/zginlint --unused-declarations src # detect dead functions, types, constants
 zig build test                            # the linter's own unit tests
 zig build lint                            # the gate this repo's CI runs
 ```
@@ -129,6 +130,31 @@ including `pub` functions; only entry points are roots.
   `src/util.zig:42:8: error function 'parseHeader' is never used
   (zginlint/no-unused-functions)`.
 
+### `zginlint/no-unused-declarations`
+
+The broader dead-code check. It is **off by default**; enable it with
+`--unused-declarations`. It reports every unreachable container-level
+declaration:
+
+- functions, including `pub` functions and methods;
+- `struct`, `enum`, and `union` types;
+- constants, variables, and import aliases;
+- nested declarations inside structs/enums/unions.
+
+The same reachability rules as `no-unused-functions` apply: imports are not
+uses, top-level declarations are graph nodes, and entry points are roots.
+A used struct keeps its field types alive; an unused struct and its unused
+methods are reported.
+
+- `--unused-declarations-ignore-pub` treats `pub` declarations as roots,
+  for libraries whose API is consumed outside the analyzed tree.
+- With both `--unused-functions` and `--unused-declarations`, functions are
+  reported once by `no-unused-functions` and other declarations by
+  `no-unused-declarations`.
+- Messages name the kind:
+  `type 'Unused' is never used`, `declaration 'n' is never used`, or
+  `function 'dead' is never used`.
+
 ## No baseline, no suppression
 
 The gate asks for **zero**. There is no pin file, no per-file ceiling, no
@@ -158,6 +184,7 @@ commit message or this README — not in a suppression comment.
 | `src/rules/no_catch_unreachable.zig` | the banned error-handling pair |
 | `src/rules/no_std_log_warn.zig` | the banned bare `std.log.warn` |
 | `src/rules/no_unused_functions.zig` | the opt-in dead-function rule |
+| `src/rules/no_unused_declarations.zig` | the opt-in dead-declaration rule |
 | `src/diagnostic.zig` | a finding and the message its rule wrote |
 | `src/rule.zig` | what a rule is: id, options fingerprint, check; project rules too |
 | `src/options.zig` | the options every rule is read with |

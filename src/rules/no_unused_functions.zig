@@ -1,6 +1,6 @@
 //! `zginlint/no-unused-functions`: a function no root can reach is dead code.
-//! Off by default; `--unused-functions` enables it for a project. Imports are
-//! not uses, and `pub` functions are candidates unless `--unused-functions-ignore-pub`.
+//! Function-only; `no-unused-declarations` covers types and constants too.
+//! Off by default; `--unused-functions` enables it for a project.
 
 const std = @import("std");
 const dead_code = @import("../dead_code.zig");
@@ -36,12 +36,14 @@ pub fn check(
     if (!options.unused_functions) return;
     const findings = try dead_code.analyze(allocator, files, .{
         .ignore_pub = options.unused_functions_ignore_pub,
+        .include_functions = true,
+        .include_declarations = false,
     });
     defer dead_code.deinitFindings(allocator, findings);
     for (findings) |finding| {
         const path = try allocator.dupe(u8, finding.path);
         errdefer allocator.free(path);
-        const message = try std.fmt.allocPrint(allocator, "function '{s}' is never used", .{finding.name});
+        const message = try dead_code.message(allocator, finding);
         errdefer allocator.free(message);
         try out.append(allocator, .{
             .path = path,

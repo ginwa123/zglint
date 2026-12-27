@@ -12,6 +12,7 @@ test {
     _ = @import("rules/max_comment_lines.zig");
     _ = @import("rules/no_catch_unreachable.zig");
     _ = @import("rules/no_std_log_warn.zig");
+    _ = @import("rules/no_unused_declarations.zig");
     _ = @import("rules/no_unused_functions.zig");
     _ = @import("zginlint.zig");
     _ = @import("cli.zig");

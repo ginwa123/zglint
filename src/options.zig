@@ -10,6 +10,10 @@ pub const Options = struct {
     unused_functions: bool = false,
     /// Treat `pub` declarations as roots instead of candidates.
     unused_functions_ignore_pub: bool = false,
+    /// Run the project-wide unused-declaration analysis. Off by default.
+    unused_declarations: bool = false,
+    /// Treat `pub` declarations as roots for the declaration rule.
+    unused_declarations_ignore_pub: bool = false,
 };
 
 /// The defaults, for a caller that has no flags to apply.
@@ -24,4 +28,6 @@ test "options: unused-function analysis is off by default" {
     const testing = std.testing;
     try testing.expect(!defaults.unused_functions);
     try testing.expect(!defaults.unused_functions_ignore_pub);
+    try testing.expect(!defaults.unused_declarations);
+    try testing.expect(!defaults.unused_declarations_ignore_pub);
 }
