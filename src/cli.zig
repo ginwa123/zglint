@@ -13,7 +13,8 @@ pub const exit_usage: u8 = 2;
 pub const usage =
     \\zginlint — a linter for Zig source.
     \\Rules: zginlint/max-comment-lines, zginlint/no-catch-unreachable,
-    \\       zginlint/no-std-log-warn.
+    \\       zginlint/no-std-log-warn, zginlint/no-unused-functions,
+    \\       zginlint/no-unused-declarations.
     \\
     \\usage: zginlint [options] <path>...
     \\
@@ -24,6 +25,17 @@ pub const usage =
     \\options:
     \\  --max-comment-lines <n>   Ceiling on the lines of one comment block
     \\                            (zginlint/max-comment-lines, default 3).
+    \\  --unused-functions        Enable project-wide dead-function detection
+    \\                            (zginlint/no-unused-functions, default off).
+    \\  --unused-functions-ignore-pub
+    \\                            Enable --unused-functions and treat pub
+    \\                            declarations as roots instead of candidates.
+    \\  --unused-declarations     Enable project-wide dead-declaration detection
+    \\                            for functions, types, constants and variables
+    \\                            (zginlint/no-unused-declarations, default off).
+    \\  --unused-declarations-ignore-pub
+    \\                            Enable --unused-declarations and treat pub
+    \\                            declarations as roots instead of candidates.
     \\  -h, --help                Print this text.
     \\
     \\exit: 0 clean, 1 findings, 2 usage or I/O error
@@ -32,11 +44,21 @@ pub const usage =
 
 pub const Args = struct {
     max_comment_lines: u32 = options_mod.defaults.max_comment_lines,
+    unused_functions: bool = options_mod.defaults.unused_functions,
+    unused_functions_ignore_pub: bool = options_mod.defaults.unused_functions_ignore_pub,
+    unused_declarations: bool = options_mod.defaults.unused_declarations,
+    unused_declarations_ignore_pub: bool = options_mod.defaults.unused_declarations_ignore_pub,
     /// Owned slice of entries borrowed from argv.
     paths: []const []const u8 = &.{},
 
     pub fn options(self: *const Args) options_mod.Options {
-        return .{ .max_comment_lines = self.max_comment_lines };
+        return .{
+            .max_comment_lines = self.max_comment_lines,
+            .unused_functions = self.unused_functions,
+            .unused_functions_ignore_pub = self.unused_functions_ignore_pub,
+            .unused_declarations = self.unused_declarations,
+            .unused_declarations_ignore_pub = self.unused_declarations_ignore_pub,
+        };
     }
 
     pub fn deinit(self: *Args, allocator: std.mem.Allocator) void {
@@ -79,6 +101,24 @@ pub fn parse(allocator: std.mem.Allocator, argv: []const []const u8) !Parsed {
                 error.InvalidNumber => return invalid(allocator, "--max-comment-lines wants a number"),
                 error.NotPositive => return invalid(allocator, "--max-comment-lines wants a number of at least 1"),
             };
+            continue;
+        }
+        if (std.mem.eql(u8, argument, "--unused-functions")) {
+            args.unused_functions = true;
+            continue;
+        }
+        if (std.mem.eql(u8, argument, "--unused-functions-ignore-pub")) {
+            args.unused_functions = true;
+            args.unused_functions_ignore_pub = true;
+            continue;
+        }
+        if (std.mem.eql(u8, argument, "--unused-declarations")) {
+            args.unused_declarations = true;
+            continue;
+        }
+        if (std.mem.eql(u8, argument, "--unused-declarations-ignore-pub")) {
+            args.unused_declarations = true;
+            args.unused_declarations_ignore_pub = true;
             continue;
         }
         if (argument.len > 1 and argument[0] == '-') {
@@ -141,6 +181,11 @@ fn lint(
     // happened to have a finding. "0 in 0" therefore means nothing was read at all.
     try stdout.print("zginlint: {d} finding(s) in {d} file(s)", .{ total, reports.len });
     for (zginlint.rules) |declaration| {
+        const per_rule = countRule(reports, declaration.id);
+        if (per_rule == 0) continue;
+        try stdout.print(" — {s}: {d}", .{ declaration.id, per_rule });
+    }
+    for (zginlint.project_rules) |declaration| {
         const per_rule = countRule(reports, declaration.id);
         if (per_rule == 0) continue;
         try stdout.print(" — {s}: {d}", .{ declaration.id, per_rule });
@@ -237,6 +282,8 @@ test "cli: --help prints usage and exits clean" {
     try testing.expectEqual(@as(u8, 0), result.code);
     try testing.expect(std.mem.indexOf(u8, result.out, "usage: zginlint") != null);
     try testing.expect(std.mem.indexOf(u8, result.out, "zginlint/no-catch-unreachable") != null);
+    try testing.expect(std.mem.indexOf(u8, result.out, "zginlint/no-unused-functions") != null);
+    try testing.expect(std.mem.indexOf(u8, result.out, "zginlint/no-unused-declarations") != null);
 }
 
 test "cli: an unknown option is a usage error naming it" {
@@ -357,4 +404,116 @@ test "cli: the ceiling from the command line reaches the rule" {
 
     try testing.expectEqual(@as(u8, 1), result.code);
     try testing.expect(std.mem.indexOf(u8, result.out, "max is 1") != null);
+}
+
+test "cli: unused functions are off by default and enabled by the flag" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "dead.zig",
+        .data = "pub fn main() void {}\nfn dead() void {}\n",
+    });
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try rootOf(&tmp, &path_buffer);
+
+    var out_buffer: [8192]u8 = undefined;
+    var err_buffer: [1024]u8 = undefined;
+    const off = try runCli(&.{root}, &out_buffer, &err_buffer);
+    try testing.expectEqual(@as(u8, 0), off.code);
+
+    const on = try runCli(&.{ "--unused-functions", root }, &out_buffer, &err_buffer);
+    try testing.expectEqual(@as(u8, 1), on.code);
+    try testing.expect(std.mem.indexOf(u8, on.out, "function 'dead' is never used") != null);
+    try testing.expect(std.mem.indexOf(u8, on.out, "zginlint/no-unused-functions: 1") != null);
+}
+
+test "cli: --unused-functions-ignore-pub leaves pub functions alone" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "dead.zig",
+        .data = "pub fn api() void {}\nfn dead() void {}\n",
+    });
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try rootOf(&tmp, &path_buffer);
+
+    var out_buffer: [8192]u8 = undefined;
+    var err_buffer: [1024]u8 = undefined;
+    const result = try runCli(&.{ "--unused-functions-ignore-pub", root }, &out_buffer, &err_buffer);
+    try testing.expectEqual(@as(u8, 1), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.out, "function 'dead' is never used") != null);
+    try testing.expect(std.mem.indexOf(u8, result.out, "function 'api'") == null);
+}
+
+test "cli: a parse error in unused-function mode exits 2" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.zig", .data = "fn broken( {\n" });
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try rootOf(&tmp, &path_buffer);
+
+    var out_buffer: [256]u8 = undefined;
+    var err_buffer: [1024]u8 = undefined;
+    const result = try runCli(&.{ "--unused-functions", root }, &out_buffer, &err_buffer);
+    try testing.expectEqual(@as(u8, 2), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.err, "could not lint") != null);
+}
+
+test "cli: --unused-declarations reports types, constants and functions" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "dead.zig",
+        .data = "const Unused = struct {};\nconst n = 1;\npub fn main() void {}\nfn dead() void {}\n",
+    });
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try rootOf(&tmp, &path_buffer);
+
+    var out_buffer: [8192]u8 = undefined;
+    var err_buffer: [1024]u8 = undefined;
+    const result = try runCli(&.{ "--unused-declarations", root }, &out_buffer, &err_buffer);
+    try testing.expectEqual(@as(u8, 1), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.out, "type 'Unused' is never used") != null);
+    try testing.expect(std.mem.indexOf(u8, result.out, "declaration 'n' is never used") != null);
+    try testing.expect(std.mem.indexOf(u8, result.out, "function 'dead' is never used") != null);
+    try testing.expect(std.mem.indexOf(u8, result.out, "zginlint/no-unused-declarations: 3") != null);
+}
+
+test "cli: --unused-declarations-ignore-pub leaves pub declarations alone" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "dead.zig",
+        .data = "pub const Api = struct { pub fn method() void {} };\nfn dead() void {}\n",
+    });
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try rootOf(&tmp, &path_buffer);
+
+    var out_buffer: [8192]u8 = undefined;
+    var err_buffer: [1024]u8 = undefined;
+    const result = try runCli(&.{ "--unused-declarations-ignore-pub", root }, &out_buffer, &err_buffer);
+    try testing.expectEqual(@as(u8, 1), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.out, "function 'dead' is never used") != null);
+    try testing.expect(std.mem.indexOf(u8, result.out, "type 'Api'") == null);
+    try testing.expect(std.mem.indexOf(u8, result.out, "function 'method'") == null);
+}
+
+test "cli: both unused flags report a function once" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "dead.zig",
+        .data = "const Unused = struct {};\nfn dead() void {}\n",
+    });
+    var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try rootOf(&tmp, &path_buffer);
+
+    var out_buffer: [8192]u8 = undefined;
+    var err_buffer: [1024]u8 = undefined;
+    const result = try runCli(&.{ "--unused-functions", "--unused-declarations", root }, &out_buffer, &err_buffer);
+    try testing.expectEqual(@as(u8, 1), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.out, "function 'dead' is never used") != null);
+    try testing.expect(std.mem.indexOf(u8, result.out, "type 'Unused' is never used") != null);
+    try testing.expect(std.mem.indexOf(u8, result.out, "zginlint/no-unused-functions: 1") != null);
+    try testing.expect(std.mem.indexOf(u8, result.out, "zginlint/no-unused-declarations: 1") != null);
 }
