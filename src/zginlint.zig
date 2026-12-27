@@ -540,7 +540,9 @@ test "zginlint: lintPath and lintDir remain single-path per-file entry points" {
         for (by_dir.items) |*report| report.deinit(testing.allocator);
         by_dir.deinit(testing.allocator);
     }
-    try lintDir(testing.allocator, testing.io, tmp.dir, "fixture", .{}, &by_dir);
+    const iterable = try tmp.dir.openDir(testing.io, ".", .{ .iterate = true });
+    defer iterable.close(testing.io);
+    try lintDir(testing.allocator, testing.io, iterable, "fixture", .{}, &by_dir);
     try testing.expectEqual(@as(usize, 1), by_dir.items.len);
     try testing.expectEqual(@as(usize, 1), by_dir.items[0].diagnostics.len);
 }
