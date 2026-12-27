@@ -4,12 +4,15 @@
 
 test {
     _ = @import("comment_scan.zig");
+    _ = @import("dead_code.zig");
     _ = @import("diagnostic.zig");
     _ = @import("io_util.zig");
     _ = @import("options.zig");
     _ = @import("rule.zig");
     _ = @import("rules/max_comment_lines.zig");
     _ = @import("rules/no_catch_unreachable.zig");
+    _ = @import("rules/no_std_log_warn.zig");
+    _ = @import("rules/no_unused_functions.zig");
     _ = @import("zginlint.zig");
     _ = @import("cli.zig");
 }

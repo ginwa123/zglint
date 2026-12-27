@@ -15,6 +15,13 @@ pub fn readFileAlloc(allocator: std.mem.Allocator, io: std.Io, path: []const u8)
     return reader.interface.allocRemaining(allocator, .unlimited);
 }
 
+/// Copy `source` into a NUL-terminated buffer. `std.zig.Ast.parse` borrows
+/// such a slice, and `allocSentinel` works on both Zig 0.16 and 0.17.
+pub fn dupeZ(allocator: std.mem.Allocator, source: []const u8) ![:0]u8 {
+    const out = try allocator.allocSentinel(u8, source.len, 0);
+    @memcpy(out, source);
+    return out;
+}
 
 /// `dir/name` with a forward slash on every platform, so a report reads the
 /// same everywhere.

@@ -17,6 +17,7 @@ consumer, pinning it by URL + hash in `build.zig.zon`.
 zig build                                 # build zig-out/bin/zginlint
 zig-out/bin/zginlint src                  # report every finding, exit 1 if any
 zig-out/bin/zginlint --max-comment-lines 2 src
+zig-out/bin/zginlint --unused-functions src   # also detect dead functions
 zig build test                            # the linter's own unit tests
 zig build lint                            # the gate this repo's CI runs
 ```
@@ -101,6 +102,33 @@ A tree that still carries the old call adopts this rule only after migrating
 those sites; `pabrik` counts them at 153 across 58 files, so the rule lands
 here first and its pin moves when that migration does.
 
+### `zginlint/no-unused-functions`
+
+A project-wide dead-function check. It is **off by default**; enable it per
+run with `--unused-functions`. Every function with a body is checked,
+including `pub` functions; only entry points are roots.
+
+- An import is not a use. `const util = @import("util.zig");` alone leaves
+  every function in `util.zig` unused; only an actual reference or call
+  counts.
+- Top-level declarations are graph nodes too: an unused
+  `const x = foo();` does not keep `foo` alive.
+- Roots are `main`, `build` in `build.zig`, `export fn`, `test` blocks,
+  container-level `comptime` blocks, and anything reachable from them.
+- An ordinary `pub fn` is a candidate by default. `--unused-functions-ignore-pub`
+  makes `pub` declarations roots instead, for libraries whose API is consumed
+  outside the analyzed tree.
+- Recursion and mutual recursion do not make a function reachable on their
+  own.
+- Ambiguous references are conservative: a method call whose receiver type
+  is unknown, an unresolved name, or a dynamic `@field` keeps the possible
+  targets alive. A literal `@field(obj, "name")` keeps only that name alive.
+- A parse error fails the run closed with exit `2`; it never reports a tree
+  as clean when the analysis could not read it.
+- The finding is reported at the function name:
+  `src/util.zig:42:8: error function 'parseHeader' is never used
+  (zginlint/no-unused-functions)`.
+
 ## No baseline, no suppression
 
 The gate asks for **zero**. There is no pin file, no per-file ceiling, no
@@ -125,10 +153,13 @@ commit message or this README — not in a suppression comment.
 | file | what it owns |
 |---|---|
 | `src/comment_scan.zig` | the lexer: source bytes in, comment lines and blocks out |
+| `src/dead_code.zig` | project-wide unused-function analysis: symbols, references, call graph |
 | `src/rules/max_comment_lines.zig` | the comment-block ceiling |
 | `src/rules/no_catch_unreachable.zig` | the banned error-handling pair |
+| `src/rules/no_std_log_warn.zig` | the banned bare `std.log.warn` |
+| `src/rules/no_unused_functions.zig` | the opt-in dead-function rule |
 | `src/diagnostic.zig` | a finding and the message its rule wrote |
-| `src/rule.zig` | what a rule is: id, options fingerprint, check |
+| `src/rule.zig` | what a rule is: id, options fingerprint, check; project rules too |
 | `src/options.zig` | the options every rule is read with |
 | `src/zginlint.zig` | the engine: the rule list, `lintSource`, the tree walk, the ordering |
 | `src/cli.zig` | argv parsing, the report, the exit codes |
@@ -136,9 +167,10 @@ commit message or this README — not in a suppression comment.
 | `src/test_root.zig` | the test root `zig build test` runs |
 | `build.zig` | the exe, the `zginlint` module, `test` and `lint` |
 
-Adding a rule: put it in `src/rules/`, give it a field in `options.zig` if it
-needs one, add its declaration to `zginlint.rules`, and add its path to
-`test_root.zig`.
+Adding a per-file rule: put it in `src/rules/`, give it a field in
+`options.zig` if it needs one, add its declaration to `zginlint.rules`, and
+add its path to `test_root.zig`. A rule that needs every file goes in
+`zginlint.project_rules` instead and receives `[]const SourceFile`.
 
 ## Where it runs
 
