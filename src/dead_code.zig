@@ -372,8 +372,8 @@ fn collectFile(
             if (tree.tokenTag(name_tok) != .identifier) continue;
             const name = tree.tokenSlice(name_tok);
             const init_node = var_decl.ast.init_node.unwrap();
-            var start_tok: Ast.TokenIndex = 1;
-            var end_tok: Ast.TokenIndex = 0;
+            const decl_end = tree.lastToken(node);
+            const scan_start = if (name_tok + 1 <= decl_end) name_tok + 1 else decl_end + 1;
             var import_path: ?[]u8 = null;
             var import_member: ?[]u8 = null;
             var container_target: ?[]u8 = null;
@@ -383,12 +383,7 @@ fn collectFile(
                 const init_end = tree.lastToken(init);
                 if (containerIndexByNode(containers.items, base_container, init)) |target_container| {
                     container_target = try allocator.dupe(u8, containers.items[target_container].path);
-                    start_tok = containers.items[target_container].start_tok;
-                    end_tok = containers.items[target_container].end_tok;
                     is_type = true;
-                } else {
-                    start_tok = init_start;
-                    end_tok = init_end;
                 }
                 if (try importInfo(allocator, tree, init_start, init_end)) |info| {
                     import_path = info.path;
@@ -416,11 +411,11 @@ fn collectFile(
                 .file_index = file_index,
                 .name = name,
                 .container_path = container_path,
-                .start_tok = start_tok,
-                .end_tok = end_tok,
+                .start_tok = scan_start,
+                .end_tok = decl_end,
                 .name_tok = name_tok,
                 .decl_start_tok = tree.firstToken(node),
-                .decl_end_tok = tree.lastToken(node),
+                .decl_end_tok = decl_end,
                 .is_pub = var_decl.visib_token != null,
                 .is_export = is_export,
                 .is_root = is_root,
@@ -687,27 +682,17 @@ const Analyzer = struct {
         for (self.items, 0..) |other, other_index| {
             if (other_index == item_index) continue;
             if (other.file_index != item.file_index) continue;
-            switch (other.kind) {
-                .function => {
-                    if (strictlyInside(item.start_tok, item.end_tok, other.start_tok, other.end_tok)) {
-                        try skip.append(self.allocator, .{ .start = other.start_tok, .end = other.end_tok });
-                    }
-                },
-                .variable => {
-                    const start = other.decl_start_tok orelse continue;
-                    const end = other.decl_end_tok orelse continue;
-                    if (strictlyInside(item.start_tok, item.end_tok, start, end)) {
-                        try skip.append(self.allocator, .{ .start = start, .end = end });
-                    }
-                },
-                else => {},
+            const start = other.decl_start_tok orelse other.start_tok;
+            const end = other.decl_end_tok orelse other.end_tok;
+            if (strictlyInside(item.start_tok, item.end_tok, start, end)) {
+                try skip.append(self.allocator, .{ .start = start, .end = end });
             }
         }
         for (self.containers) |container| {
             if (container.file_index != item.file_index) continue;
             if (container.node == .root) continue;
             if (strictlyInside(item.start_tok, item.end_tok, container.start_tok, container.end_tok)) {
-                try skip.append(self.allocator, .{ .start = container.start_tok, .end = container.end_tok });
+                try addContainerFieldSkips(self.allocator, tree, container.node, &skip);
             }
         }
         std.mem.sort(Range, skip.items, {}, rangeLess);
@@ -738,7 +723,9 @@ const Analyzer = struct {
                 }
             }
             const tag = tree.tokenTag(tok);
-            if (tag == .builtin and std.mem.eql(u8, tree.tokenSlice(tok), "@field")) {
+            if (tag == .builtin and (std.mem.eql(u8, tree.tokenSlice(tok), "@field") or
+                std.mem.eql(u8, tree.tokenSlice(tok), "@hasDecl")))
+            {
                 try self.handleFieldBuiltin(item_index, tok);
             } else if (tag == .identifier) {
                 if (tok >= 1 and tree.tokenTag(tok - 1) == .period) {
@@ -1006,6 +993,26 @@ fn rangeLess(_: void, left: Range, right: Range) bool {
     return left.end < right.end;
 }
 
+fn addContainerFieldSkips(
+    allocator: std.mem.Allocator,
+    tree: *const Ast,
+    container_node: Ast.Node.Index,
+    skip: *std.ArrayList(Range),
+) !void {
+    var buf: [2]Ast.Node.Index = undefined;
+    const decl = tree.fullContainerDecl(&buf, container_node) orelse return;
+    const is_enum = std.mem.eql(u8, tree.tokenSlice(decl.ast.main_token), "enum");
+    for (decl.ast.members) |member| {
+        const field = tree.fullContainerField(member) orelse continue;
+        const main = field.ast.main_token;
+        if (tree.tokenTag(main) != .identifier) continue;
+        const named = is_enum or
+            (main + 1 < tree.tokens.len and tree.tokenTag(main + 1) == .colon);
+        if (!named) continue;
+        try skip.append(allocator, .{ .start = main, .end = main });
+    }
+}
+
 const testing = std.testing;
 
 fn testFile(path: []const u8, source: []const u8) !rule.SourceFile {
@@ -1262,6 +1269,47 @@ test "dead_code: a local constant in a top-level block is not a declaration" {
     }, .{ .include_declarations = true });
     defer deinitFindings(testing.allocator, findings);
     try expectNames(&.{}, findings);
+}
+
+test "dead_code: a literal @hasDecl uses the named function" {
+    const findings = try analyzeSources(&.{
+        "const S = struct { pub fn jsonStringify() void {} pub fn dead() void {} };\npub fn main() void { _ = @hasDecl(S, \"jsonStringify\"); }\n",
+    }, .{});
+    defer deinitFindings(testing.allocator, findings);
+    try expectNames(&.{"dead"}, findings);
+}
+
+test "dead_code: a dynamic @hasDecl keeps everything alive" {
+    const findings = try analyzeSources(&.{
+        "fn a() void {}\nfn b() void {}\npub fn main() void { const name = \"a\"; _ = @hasDecl(@This(), name); }\n",
+    }, .{});
+    defer deinitFindings(testing.allocator, findings);
+    try expectNames(&.{}, findings);
+}
+
+test "dead_code: a container-level var type annotation uses the type" {
+    const findings = try analyzeSources(&.{
+        "const State = struct { count: usize };\nvar state: State = .{ .count = 0 };\npub fn main() void { _ = &state; }\n",
+    }, .{ .include_declarations = true });
+    defer deinitFindings(testing.allocator, findings);
+    try expectNames(&.{}, findings);
+}
+
+test "dead_code: an anonymous struct field type in a test block is a use" {
+    const findings = try analyzeSources(&.{
+        "const kserver = @import(\"f1.zig\").server;\ntest \"x\" { const cases = [_]struct { handler: kserver.HandlerFn, body: []const u8 }{}; _ = cases; }\n",
+        "pub const server = struct { pub const HandlerFn = *const fn () void; };\n",
+    }, .{ .include_declarations = true });
+    defer deinitFindings(testing.allocator, findings);
+    try expectNames(&.{}, findings);
+}
+
+test "dead_code: struct and enum field names are not uses" {
+    const findings = try analyzeSources(&.{
+        "fn handler() void {}\nfn dead() void {}\nconst S = struct { handler: u8 };\nconst E = enum { dead };\npub fn main() void { _ = S; _ = E; }\n",
+    }, .{ .include_declarations = true });
+    defer deinitFindings(testing.allocator, findings);
+    try expectNames(&.{ "handler", "dead" }, findings);
 }
 
 test "dead_code: a parse error fails closed" {
